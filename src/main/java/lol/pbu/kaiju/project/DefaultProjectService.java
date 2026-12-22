@@ -14,6 +14,9 @@ import lol.pbu.kaiju.audit.AuditAction;
 import lol.pbu.kaiju.audit.AuditService;
 import lol.pbu.kaiju.boundary.Boundary;
 import lol.pbu.kaiju.boundary.BoundaryService;
+import lol.pbu.kaiju.moderation.ModerationAssignment;
+import lol.pbu.kaiju.moderation.ModerationService;
+import lol.pbu.kaiju.moderation.ModerationTier;
 import lol.pbu.kaiju.notification.NotificationService;
 import lol.pbu.kaiju.organization.Organization;
 import lol.pbu.kaiju.project.ProjectRelationService.PreparedRelations;
@@ -35,6 +38,7 @@ import java.sql.SQLException;
 import java.text.Normalizer;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -62,8 +66,10 @@ public class DefaultProjectService implements ProjectService {
     private final ProjectAccessService projectAccessService;
     private final AuditService auditService;
     private final NotificationService notificationService;
+    private final ModerationService moderationService;
     private final TransactionOperations<Connection> transactionOperations;
 
+    @SuppressWarnings("java:S107")
     public DefaultProjectService(
             ProjectRepository projectRepository,
             ProjectReadService projectReadService,
@@ -71,6 +77,7 @@ public class DefaultProjectService implements ProjectService {
             ProjectAccessService projectAccessService,
             AuditService auditService,
             NotificationService notificationService,
+            ModerationService moderationService,
             TransactionOperations<Connection> transactionOperations
     ) {
         this.projectRepository = projectRepository;
@@ -79,6 +86,7 @@ public class DefaultProjectService implements ProjectService {
         this.projectAccessService = projectAccessService;
         this.auditService = auditService;
         this.notificationService = notificationService;
+        this.moderationService = moderationService;
         this.transactionOperations = transactionOperations;
     }
 
@@ -237,15 +245,32 @@ public class DefaultProjectService implements ProjectService {
         );
 
         ProjectStatus initialStatus = projectAccessService.evaluateProjectCreationByUser(actor, candidate, creationAuthority);
-        Project saved = projectRepository.save(candidate.withStatus(initialStatus));
+        Project toSave = candidate.withStatus(initialStatus);
+        ModerationAssignment assignment = null;
+        if (isPendingStatus(initialStatus)) {
+            assignment = moderationService.resolveSubmissionAssignment(
+                    org.id(),
+                    managingRegion,
+                    prepared.locations(),
+                    OffsetDateTime.now(ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS)
+            );
+            toSave = toSave.withModerationState(
+                    assignment.managingRegion(),
+                    null,
+                    assignment.tier(),
+                    assignment.escalationDeadlineAt(),
+                    null
+            );
+        }
+        Project saved = projectRepository.save(toSave);
         SyncedRelations synced = projectRelationService.syncRelations(saved.id(), project, prepared);
         Project created = saved
                 .withLocations(synced.locations())
                 .withBoundaries(synced.boundaries())
                 .withContributions(synced.contributions());
         auditService.recordProjectAudit(created, actor, AuditAction.CREATED);
-        if (created.managingRegion() != null && created.status() == ProjectStatus.PENDING) {
-            notificationService.queueReviewAssignmentNotices(created, created.managingRegion(), false);
+        if (assignment != null) {
+            queueAssignmentNotifications(created, assignment, false);
         }
         return created;
     }
@@ -255,6 +280,7 @@ public class DefaultProjectService implements ProjectService {
     @NonNull
     public Project updateProject(@NonNull UUID id, @NonNull Project project, @NonNull UUID actorUserId) {
         User actor = projectAccessService.requireActor(actorUserId);
+        projectRepository.lockByIdForUpdate(id);
         Project existing = projectAccessService.requireModifiableProject(
                 projectRepository.findById(id).orElse(null),
                 actor,
@@ -290,7 +316,10 @@ public class DefaultProjectService implements ProjectService {
         if (normalizedProject.locations() != null) {
             projectAccessService.authorizeProjectLocationUpdate(actor, candidate);
         }
-        projectAccessService.validateLocationsInRegion(candidate, targetRegion, !prepared.locations().isEmpty());
+        UUID requestedRegionId = normalizedProject.managingRegion() != null ? normalizedProject.managingRegion().id() : null;
+        if (requestedRegionId != null || !isPendingStatus(existing.status()) || !prepared.locationsModified()) {
+            projectAccessService.validateLocationsInRegion(candidate, targetRegion, !prepared.locations().isEmpty());
+        }
 
         ProjectStatus newStatus = projectAccessService.determineUpdatedStatus(
                 actor,
@@ -301,15 +330,28 @@ public class DefaultProjectService implements ProjectService {
         );
 
         SyncedRelations synced = projectRelationService.syncRelations(id, normalizedProject, prepared);
+        Project baseToSave = candidate
+                .withLocations(synced.locations())
+                .withBoundaries(synced.boundaries())
+                .withContributions(synced.contributions())
+                .withStatus(newStatus);
+        ModerationUpdatePlan moderationPlan = planModerationUpdate(new ModerationUpdateContext(
+                existing,
+                candidate,
+                baseToSave,
+                effectiveOrgId,
+                targetRegion,
+                requestedRegionId,
+                newStatus,
+                prepared
+        ));
+
         Project updated;
         try {
-            updated = projectRepository.update(
-                    candidate
-                            .withLocations(synced.locations())
-                            .withBoundaries(synced.boundaries())
-                            .withContributions(synced.contributions())
-                            .withStatus(newStatus)
-            ).withContributions(synced.contributions());
+            updated = projectRepository.update(moderationPlan.projectToSave())
+                    .withLocations(synced.locations())
+                    .withBoundaries(synced.boundaries())
+                    .withContributions(synced.contributions());
         } catch (RuntimeException ex) {
             if (isSlugUniqueViolation(ex)) {
                 throw new HttpStatusException(HttpStatus.CONFLICT, SLUG_ALREADY_IN_USE);
@@ -318,7 +360,9 @@ public class DefaultProjectService implements ProjectService {
         }
 
         auditService.recordProjectAudit(updated, actor, AuditAction.EDITED);
-        queueReviewNoticeIfAssigned(existing, updated);
+        if (moderationPlan.assignment() != null) {
+            queueAssignmentNotifications(updated, moderationPlan.assignment(), moderationPlan.reassigned());
+        }
         return updated;
     }
 
@@ -444,18 +488,173 @@ public class DefaultProjectService implements ProjectService {
         return value.substring(start, end);
     }
 
-    private void queueReviewNoticeIfAssigned(Project existing, Project updated) {
-        if (updated.managingRegion() == null || !isPendingStatus(updated.status())) {
-            return;
+    private ModerationUpdatePlan planModerationUpdate(ModerationUpdateContext ctx) {
+        OffsetDateTime nowUtc = OffsetDateTime.now(ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS);
+        boolean existingPending = isPendingStatus(ctx.existing().status());
+        boolean newPending = isPendingStatus(ctx.newStatus());
+        UUID existingRegionId = ctx.existing().managingRegion() != null
+                ? ctx.existing().managingRegion().id()
+                : null;
+
+        if (!existingPending && newPending) {
+            ModerationAssignment assignment = moderationService.resolveSubmissionAssignment(
+                    ctx.effectiveOrgId(),
+                    ctx.targetRegion(),
+                    ctx.prepared().locations(),
+                    nowUtc
+            );
+            Project withState = ctx.baseToSave().withModerationState(
+                    assignment.managingRegion(),
+                    null,
+                    assignment.tier(),
+                    assignment.escalationDeadlineAt(),
+                    null
+            );
+            return new ModerationUpdatePlan(withState, assignment, false);
         }
-        UUID existingRegionId = existing.managingRegion() != null ? existing.managingRegion().id() : null;
-        UUID updatedRegionId = updated.managingRegion().id();
-        boolean regionChanged = !Objects.equals(existingRegionId, updatedRegionId);
-        boolean existingPending = isPendingStatus(existing.status());
-        boolean reassigned = existingPending && existingRegionId != null && regionChanged;
-        if (regionChanged || !existingPending) {
-            notificationService.queueReviewAssignmentNotices(updated, updated.managingRegion(), reassigned);
+
+        if (existingPending && newPending) {
+            return planPendingToPendingUpdate(ctx, existingRegionId, nowUtc);
         }
+
+        if (ctx.newStatus() == ProjectStatus.ACTIVE) {
+            return new ModerationUpdatePlan(
+                    ctx.baseToSave().withModerationState(ctx.targetRegion(), null, null, null, null),
+                    null,
+                    false
+            );
+        }
+        return new ModerationUpdatePlan(ctx.baseToSave(), null, false);
+    }
+
+    private ModerationUpdatePlan planPendingToPendingUpdate(
+            ModerationUpdateContext ctx,
+            @Nullable UUID existingRegionId,
+            OffsetDateTime nowUtc
+    ) {
+        Project existing = ctx.existing();
+        AdministrativeRegion targetRegion = ctx.targetRegion();
+        PreparedRelations prepared = ctx.prepared();
+        boolean locationLeftTargetRegion = targetRegion != null && targetRegion.id() != null
+                && (prepared.locations().isEmpty()
+                    || !projectAccessService.areAllLocationsInRegion(ctx.candidate(), targetRegion.id()));
+        boolean movedIntoRegionFromHq = !prepared.locations().isEmpty()
+                && (targetRegion == null
+                    || (existing.moderationTier() == ModerationTier.HQ && prepared.existingLocations().isEmpty()));
+        boolean shouldReroute = ctx.requestedRegionId() == null
+                && prepared.locationsModified()
+                && (locationLeftTargetRegion || movedIntoRegionFromHq);
+
+        if (shouldReroute) {
+            ModerationAssignment assignment = moderationService.resolveSubmissionAssignment(
+                    ctx.effectiveOrgId(),
+                    null,
+                    prepared.locations(),
+                    nowUtc
+            );
+            UUID newRegionId = assignment.managingRegion() != null ? assignment.managingRegion().id() : null;
+            boolean queueOrRegionChanged = !Objects.equals(existingRegionId, newRegionId)
+                    || existing.moderationTier() != assignment.tier();
+            if (queueOrRegionChanged) {
+                Project withState = ctx.baseToSave().withModerationState(
+                        assignment.managingRegion(),
+                        null,
+                        assignment.tier(),
+                        assignment.escalationDeadlineAt(),
+                        null
+                );
+                return new ModerationUpdatePlan(withState, assignment, true);
+            }
+            return new ModerationUpdatePlan(
+                    preserveOrInitializeModerationState(ctx.baseToSave(), existing, targetRegion, nowUtc),
+                    null,
+                    false
+            );
+        }
+
+        if (ctx.requestedRegionId() != null && !Objects.equals(existingRegionId, ctx.requestedRegionId())) {
+            ModerationAssignment assignment = moderationService.resolveSubmissionAssignment(
+                    ctx.effectiveOrgId(),
+                    targetRegion,
+                    prepared.locations(),
+                    nowUtc
+            );
+            Project withState = ctx.baseToSave().withModerationState(
+                    assignment.managingRegion(),
+                    null,
+                    ModerationTier.TIER_1,
+                    assignment.escalationDeadlineAt(),
+                    null
+            );
+            return new ModerationUpdatePlan(withState, assignment, true);
+        }
+
+        return new ModerationUpdatePlan(
+                preserveOrInitializeModerationState(ctx.baseToSave(), existing, targetRegion, nowUtc),
+                null,
+                false
+        );
+    }
+
+    private record ModerationUpdateContext(
+            Project existing,
+            Project candidate,
+            Project baseToSave,
+            @Nullable UUID effectiveOrgId,
+            @Nullable AdministrativeRegion targetRegion,
+            @Nullable UUID requestedRegionId,
+            ProjectStatus newStatus,
+            PreparedRelations prepared
+    ) {
+    }
+
+    private Project preserveOrInitializeModerationState(
+            Project baseToSave,
+            Project existing,
+            @Nullable AdministrativeRegion targetRegion,
+            OffsetDateTime nowUtc
+    ) {
+        if (existing.moderationTier() != null) {
+            return existing.rejectionReason() == null
+                    ? baseToSave
+                    : baseToSave.withModerationState(
+                            targetRegion,
+                            null,
+                            existing.moderationTier(),
+                            existing.escalationDeadlineAt(),
+                            existing.escalatedAt()
+                    );
+        }
+        ModerationTier initializedTier = targetRegion != null ? ModerationTier.TIER_1 : ModerationTier.HQ;
+        OffsetDateTime initializedDeadline = targetRegion != null
+                ? nowUtc.plus(moderationService.tier1Window())
+                : null;
+        return baseToSave.withModerationState(
+                targetRegion,
+                null,
+                initializedTier,
+                initializedDeadline,
+                existing.escalatedAt()
+        );
+    }
+
+    private void queueAssignmentNotifications(
+            Project project,
+            ModerationAssignment assignment,
+            boolean reassigned
+    ) {
+        if (assignment.tier() == ModerationTier.TIER_1 && assignment.managingRegion() != null) {
+            notificationService.queueReviewAssignmentNotices(project, assignment.managingRegion(), reassigned);
+        } else if (assignment.tier() == ModerationTier.HQ) {
+            notificationService.queueHqReviewAssignmentNotices(project, reassigned);
+        }
+    }
+
+    private record ModerationUpdatePlan(
+            Project projectToSave,
+            @Nullable ModerationAssignment assignment,
+            boolean reassigned
+    ) {
     }
 
     private static boolean isPendingStatus(@Nullable ProjectStatus status) {
@@ -482,6 +681,7 @@ public class DefaultProjectService implements ProjectService {
             );
         }
         User actor = projectAccessService.requireActor(actorUserId);
+        projectRepository.lockByIdForUpdate(id);
         Project existing = projectAccessService.requireModifiableProject(
                 projectRepository.findById(id).orElse(null),
                 actor,
@@ -494,43 +694,5 @@ public class DefaultProjectService implements ProjectService {
 
         auditService.recordProjectAudit(deleted, actor, AuditAction.EDITED);
         notificationService.queueProjectCancellationNotices(deleted, cancellationMessage);
-    }
-
-    @Override
-    @Transactional
-    @NonNull
-    public Project approveProject(@NonNull UUID id, @NonNull UUID actorUserId) {
-        User actor = projectAccessService.authorizeRegionalAdminApproval(actorUserId, id);
-
-        Project existing = projectRepository.findByIdAndDeletedAtIsNull(id)
-                .orElseThrow(() -> new HttpStatusException(HttpStatus.NOT_FOUND, ProjectAccessService.PROJECT_NOT_FOUND));
-
-        if (existing.status() != ProjectStatus.PENDING && existing.status() != ProjectStatus.PENDING_UPDATE) {
-            throw new HttpStatusException(HttpStatus.BAD_REQUEST, "Only PENDING or PENDING_UPDATE projects can be approved");
-        }
-
-        Project approved = projectRepository.update(existing.withStatus(ProjectStatus.ACTIVE));
-
-        auditService.recordProjectAudit(approved, actor, AuditAction.APPROVED);
-        return approved;
-    }
-
-    @Override
-    @Transactional
-    @NonNull
-    public Project rejectProject(@NonNull UUID id, @NonNull UUID actorUserId) {
-        User actor = projectAccessService.authorizeRegionalAdminApproval(actorUserId, id);
-
-        Project existing = projectRepository.findByIdAndDeletedAtIsNull(id)
-                .orElseThrow(() -> new HttpStatusException(HttpStatus.NOT_FOUND, ProjectAccessService.PROJECT_NOT_FOUND));
-
-        if (existing.status() == ProjectStatus.DRAFT || existing.status() == ProjectStatus.REJECTED) {
-            throw new HttpStatusException(HttpStatus.BAD_REQUEST, "Cannot reject a project in " + existing.status() + " status");
-        }
-
-        Project rejected = projectRepository.update(existing.withStatus(ProjectStatus.REJECTED));
-
-        auditService.recordProjectAudit(rejected, actor, AuditAction.REJECTED);
-        return rejected;
     }
 }
